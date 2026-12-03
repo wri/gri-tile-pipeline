@@ -1,5 +1,12 @@
 # Release notes for gri-tile-pipeline
 
+## 2026/12/03
+Clarified behavior and documentation for year parameter on run-project function:
+1. Typed `_invoke_tm_patch`'s `year` as `int | None`, matching existing behaviour: `run-project --tm-patch` without `--year` sends each polygon's `pred_year` (plantstart year - 1) as the TerraMatch yearOfAnalysis.
+2. `run-project` now rejects `--year` combined with `--input` (request CSV) with a usage error. Previously `--year` was silently ignored, because request-CSV input always uses plantstart_year - 1.
+3. Clarified `run-project` help text for `--year` and `--tm-patch`.
+4. Clarified `tm-patch` help text for `--year` and `--year-column`: a populated `--year-column` value takes precedence, and `--year` is only the fallback for empty rows.
+
 ## 2026/09/16
 1. Added control to pyproject.toml file for whether tests of golden or ARD tile datasets are run.
 2. Updated conftest with the logic for handling this control.
