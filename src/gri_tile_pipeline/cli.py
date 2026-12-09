@@ -1569,6 +1569,10 @@ def run(
         logger.info(f"Step: mosaic ({n} tiles, year={year}) -> {mosaic_output}")
         from gri_tile_pipeline.steps.mosaic import run_mosaic
 
+        # Guaranteed non-None by the "--year is required when 'mosaic' is
+        # in --steps" UsageError check above; mypy can't see across that
+        # separate if-block, so assert to narrow for the type checker.
+        assert year is not None
         run_mosaic(tiles, dest, year, mosaic_output, cfg, polygons_path=polygons)
 
     # -- Stats --
@@ -1577,6 +1581,11 @@ def run(
         from gri_tile_pipeline.steps.zonal_stats import run_zonal_stats
 
         tiles_bucket = dest.replace("s3://", "").split("/")[0] if dest.startswith("s3://") else dest
+        # Guaranteed non-None by the "--polygons"/"--year is required when
+        # 'stats' is in --steps" UsageError checks above; same cross-block
+        # narrowing limitation as the mosaic step.
+        assert polygons is not None
+        assert year is not None
         run_zonal_stats(polygons, tiles_bucket, year, output, cfg)
 
     any_failed = dl_exit != ExitCode.SUCCESS or pred_exit != ExitCode.SUCCESS
@@ -1599,9 +1608,12 @@ def run(
 @click.option("--indicator-slug", default="treeCover", show_default=True,
               help="indicatorSlug sent to TerraMatch.")
 @click.option("--year", type=int, default=None,
-              help="yearOfAnalysis fallback; if omitted, rows must populate --year-column.")
+              help="Fallback yearOfAnalysis, used only for rows whose --year-column value "
+                   "is missing or empty; a populated column value always wins. If omitted, "
+                   "every row must populate --year-column.")
 @click.option("--year-column", default="year", show_default=True,
-              help="Column in results.csv that holds the per-row year (falls back to --year).")
+              help="Column in results.csv that holds the per-row year. Takes precedence "
+                   "over --year; --year is used only where this column is missing or empty.")
 @click.option("--project-phase", default="implementation", show_default=True,
               help="projectPhase sent to TerraMatch.")
 @click.option("--percent-column", default="ttc", show_default=True,
@@ -1667,7 +1679,7 @@ def tm_patch(
 
     try:
         base_url_resolved, token_resolved = resolve_tm_creds(
-            tm_env, token=token, base_url=base_url,
+            tm_env, token=token, base_url=base_url,  # type: ignore[arg-type]
         )
     except MissingTMCredential as e:
         raise click.ClickException(str(e))
@@ -1817,7 +1829,10 @@ def doctor(ctx: click.Context, check_tm: bool, tm_env: str) -> None:
 @click.option("--geoparquet", default="temp/tm.geoparquet",
               help="Path to TerraMatch geoparquet file.")
 @click.option("--year", type=int, default=None,
-              help="Override prediction year (default: plantstart - 1).")
+              help="Prediction year applied to every polygon; with --tm-patch it is also "
+                   "the yearOfAnalysis sent to TerraMatch. Default: each polygon's "
+                   "plantstart year - 1. Not allowed with --input: a request CSV always "
+                   "uses plantstart - 1.")
 @click.option("-o", "--output", default=None,
               help="Output CSV path.")
 @click.option("--local", is_flag=True,
@@ -1839,7 +1854,8 @@ def doctor(ctx: click.Context, check_tm: bool, tm_env: str) -> None:
               help="Show what would happen without executing.")
 @click.option("--yes", is_flag=True, help="Skip confirmation prompts.")
 @click.option("--tm-patch", "tm_patch_enabled", is_flag=True,
-              help="After stats, patch results back to TerraMatch.")
+              help="After stats, patch results back to TerraMatch, using each polygon's "
+                   "prediction year (see --year).")
 @click.option("--tm-patch-env", type=click.Choice(["staging", "production"]),
               default="staging", show_default=True,
               help="Environment for --tm-patch.")
@@ -1850,16 +1866,16 @@ def doctor(ctx: click.Context, check_tm: bool, tm_env: str) -> None:
 @click.pass_context
 def run_project(
     ctx: click.Context,
-    short_name: str,
+    short_name: str | None,
     input_csv: str | None,
-    project_ids: list[str] | None,
-    short_names_opt: list[str] | None,
-    framework_keys: list[str] | None,
-    poly_uuids: list[str] | None,
-    cohorts: list[str] | None,
+    project_ids: tuple[str, ...],
+    short_names_opt: tuple[str, ...],
+    framework_keys: tuple[str, ...],
+    poly_uuids: tuple[str, ...],
+    cohorts: tuple[str, ...],
     where_sql: str | None,
     dest: str,
-    geoparquet: bool,
+    geoparquet: str,
     year: int | None,
     output: str,
     local: bool,
@@ -1915,6 +1931,13 @@ def run_project(
         raise click.UsageError(
             "Provide exactly one of: SHORT_NAME, --input, or filter flags.",
         )
+    # Request-CSV input always derives pred_year = plantstart_year - 1
+    # (see _extract_from_request_csv), so --year would be silently ignored.
+    if input_csv and year is not None:
+        raise click.UsageError(
+            "--year cannot be used with --input: a request CSV always uses "
+            "plantstart_year - 1 as the prediction year.",
+        )
 
     cfg = ctx.obj["cfg"]
 
@@ -1922,6 +1945,7 @@ def run_project(
         cfg.zonal.shift_error_enabled = shift_error
 
     if not dry_run and not check_only and not yes:
+        source: str | None
         if has_filter:
             source = "filter"
         else:
@@ -1935,6 +1959,9 @@ def run_project(
 
     if tm_patch_enabled and not tm_patch_project_id:
         raise click.UsageError("--tm-patch requires --tm-patch-project-id.")
+    # `year` stays optional with --tm-patch: when omitted, run_project_pipeline
+    # derives a per-polygon `pred_year` from plantstart and writes it to
+    # results.csv, and _invoke_tm_patch reads each row's year from that column.
 
     try:
         result = run_project_pipeline(
@@ -1974,6 +2001,9 @@ def run_project(
         and not dry_run
         and not check_only
     ):
+        # Guaranteed non-None by the "--tm-patch requires --tm-patch-project-id"
+        # UsageError check above; mypy can't see across that separate if-block.
+        assert tm_patch_project_id is not None
         _invoke_tm_patch(
             ctx,
             results_csv=results_path,
@@ -1986,7 +2016,7 @@ def run_project(
     ctx.exit(run_exit)
 
 
-def _invoke_tm_patch(ctx: click.Context, *, results_csv: str, project_id: str, tm_env: str, year: int, apply: bool) -> None:
+def _invoke_tm_patch(ctx: click.Context, *, results_csv: str, project_id: str, tm_env: str, year: int | None, apply: bool) -> None:
     """Helper: run tm-patch inline after a successful run-project stats step."""
     from gri_tile_pipeline.terramatch import (
         IndicatorSpec,

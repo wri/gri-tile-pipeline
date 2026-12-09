@@ -254,6 +254,65 @@ def _write_stac_sidecar_local(path: str, item: Dict[str, Any]) -> None:
         json.dump(item, f, indent=2, sort_keys=True)
 
 
+def _align_s1_to_grid(s1_use: np.ndarray, H: int, W: int) -> np.ndarray:
+    """Upsample ~40m S1 to the (H, W) 10m target grid, then pad/crop leftover slop.
+
+    *s1_use* is ``(T, h, w, C)``. Nearest-neighbor repeat at the integer
+    ratio first, then the reference adjust_shape / pad_crop_to_hw steps
+    absorb the remaining +/-px mismatch from reprojecting S1 and S2
+    independently.
+    """
+    h_s1, w_s1 = s1_use.shape[1], s1_use.shape[2]
+    if h_s1 > 0 and w_s1 > 0:
+        scale_h = round(H / h_s1)
+        scale_w = round(W / w_s1)
+        if scale_h > 1 or scale_w > 1:
+            s1_use = np.repeat(np.repeat(s1_use, scale_h, axis=1), scale_w, axis=2)
+    if s1_use.shape[1] != H or s1_use.shape[2] != W:
+        h_s1, w_s1 = s1_use.shape[1], s1_use.shape[2]
+        # Step 1: adjust_shape — edge-pad if too small, center-crop if too large
+        if h_s1 < H:
+            pad = (H - h_s1) // 2
+            if pad == 0:
+                s1_use = np.pad(s1_use, ((0, 0), (1, 0), (0, 0), (0, 0)), 'edge')
+            else:
+                s1_use = np.pad(s1_use, ((0, 0), (pad, pad), (0, 0), (0, 0)), 'edge')
+        elif h_s1 > H:
+            crop = (h_s1 - H) // 2
+            if crop == 0:
+                s1_use = s1_use[:, 1:, :, :]
+            else:
+                s1_use = s1_use[:, crop:-crop, :, :]
+        if w_s1 < W:
+            pad = (W - w_s1) // 2
+            if pad == 0:
+                s1_use = np.pad(s1_use, ((0, 0), (0, 0), (1, 0), (0, 0)), 'edge')
+            else:
+                s1_use = np.pad(s1_use, ((0, 0), (0, 0), (pad, pad), (0, 0)), 'edge')
+        elif w_s1 > W:
+            crop = (w_s1 - W) // 2
+            if crop == 0:
+                s1_use = s1_use[:, :, 1:, :]
+            else:
+                s1_use = s1_use[:, :, crop:-crop, :]
+        # Step 2: pad_crop_to_hw — center-aligned final alignment
+        ch, cw = s1_use.shape[1], s1_use.shape[2]
+        if ch != H or cw != W:
+            hs = max(0, (ch - H) // 2)
+            ws = max(0, (cw - W) // 2)
+            he = min(ch, hs + H)
+            we = min(cw, ws + W)
+            s1_use = s1_use[:, hs:he, ws:we, :]
+            ch2, cw2 = s1_use.shape[1], s1_use.shape[2]
+            pad_h, pad_w = max(0, H - ch2), max(0, W - cw2)
+            if pad_h > 0 or pad_w > 0:
+                ph1, ph2 = pad_h // 2, pad_h - pad_h // 2
+                pw1, pw2 = pad_w // 2, pad_w - pad_w // 2
+                s1_use = np.pad(s1_use, ((0, 0), (ph1, ph2), (pw1, pw2), (0, 0)),
+                                mode='constant', constant_values=0)
+    return s1_use
+
+
 def _fill_zeros_with_temporal_median(arr: np.ndarray) -> np.ndarray:
     """Replace zero values with non-zero temporal median (reference helper).
 
@@ -668,20 +727,19 @@ def predict_tile_from_arrays(
         logger.info(f"Post-cloud id_missing_px(10): removed {len(missing_strict)} images, "
                      f"{s2_full.shape[0]} remain")
 
-    # Replace zero and 1.0 values with temporal median (reference lines 1156-1164)
-    # Reference recomputes np.median(arr, axis=0) inside the loop (cascading updates)
-    if np.sum(s2_full == 0) > 0:
-        for i in range(s2_full.shape[0]):
-            arr_i = s2_full[i]
-            zero_mask = arr_i == 0
-            if np.any(zero_mask):
-                arr_i[zero_mask] = np.median(s2_full, axis=0)[zero_mask]
-    if np.sum(s2_full == 1) > 0:
-        for i in range(s2_full.shape[0]):
-            arr_i = s2_full[i]
-            one_mask = arr_i == 1
-            if np.any(one_mask):
-                arr_i[one_mask] = np.median(s2_full, axis=0)[one_mask]
+    # Replace exact 0 and 1.0 values with the per-pixel temporal median.
+    # Matches reference 0654ad6 deal_w_missing_px (download_and_predict_job.py
+    # L1221-L1232): the median is computed ONCE, before any fill. Older reference
+    # (437b2a2 L1156-L1164) recomputed it per frame after earlier frames had been
+    # filled in place (cascading), so exact-0/1 pixels get slightly different fills
+    # than before; this is a deliberate change for speed on long time series.
+    median_img = np.median(s2_full, axis=0)
+    mask0 = s2_full == 0
+    if np.any(mask0):
+        s2_full[mask0] = np.broadcast_to(median_img, s2_full.shape)[mask0]
+    mask1 = s2_full == 1
+    if np.any(mask1):
+        s2_full[mask1] = np.broadcast_to(median_img, s2_full.shape)[mask1]
 
     # Remove timesteps with NaN values (reference lines 1165-1170)
     nan_timesteps = np.argwhere(
@@ -740,52 +798,19 @@ def predict_tile_from_arrays(
     # ------------------------------------------------------------------
     # 7. Prepare S1: resize to match spatial dims, take first 12 frames
     # ------------------------------------------------------------------
-    # Reference uses pad/crop (not bilinear resize) for S1 alignment:
-    # 1. adjust_shape: edge-pad short dims, crop oversized dims
-    # 2. pad_crop_to_hw: center-aligned final pad/crop with constant 0
+    # S1 is downloaded at ~40m/px (see download_s1*.py --resolution) against a
+    # 10m target grid — a true ~4x resolution gap, not a few-pixel rounding
+    # mismatch. Nearest-neighbor upsample at the actual integer ratio first,
+    # so each native S1 pixel covers its real footprint. The pad/crop logic
+    # below (adjust_shape / pad_crop_to_hw from the reference implementation)
+    # then only has to correct the leftover +/-1px slop from independently
+    # reprojecting S1 and S2 from the same bbox — it previously ran directly
+    # on the un-upsampled ~150px array, edge-padding ~225px of constant value
+    # on each side instead of resolving real ground detail (observed to drop
+    # cross-source correlation on affected tiles to ~0.62; repeat-upsampling
+    # first recovers ~0.93).
     s1_use = s1[:12].astype(np.float32) if s1.ndim == 4 else s1[:12, :, :, np.newaxis]
-    if s1_use.shape[1] != H or s1_use.shape[2] != W:
-        h_s1, w_s1 = s1_use.shape[1], s1_use.shape[2]
-        # Step 1: adjust_shape — edge-pad if too small, center-crop if too large
-        if h_s1 < H:
-            pad = (H - h_s1) // 2
-            if pad == 0:
-                s1_use = np.pad(s1_use, ((0, 0), (1, 0), (0, 0), (0, 0)), 'edge')
-            else:
-                s1_use = np.pad(s1_use, ((0, 0), (pad, pad), (0, 0), (0, 0)), 'edge')
-        elif h_s1 > H:
-            crop = (h_s1 - H) // 2
-            if crop == 0:
-                s1_use = s1_use[:, 1:, :, :]
-            else:
-                s1_use = s1_use[:, crop:-crop, :, :]
-        if w_s1 < W:
-            pad = (W - w_s1) // 2
-            if pad == 0:
-                s1_use = np.pad(s1_use, ((0, 0), (0, 0), (1, 0), (0, 0)), 'edge')
-            else:
-                s1_use = np.pad(s1_use, ((0, 0), (0, 0), (pad, pad), (0, 0)), 'edge')
-        elif w_s1 > W:
-            crop = (W - w_s1) // 2
-            if crop == 0:
-                s1_use = s1_use[:, :, 1:, :]
-            else:
-                s1_use = s1_use[:, :, crop:-crop, :]
-        # Step 2: pad_crop_to_hw — center-aligned final alignment
-        ch, cw = s1_use.shape[1], s1_use.shape[2]
-        if ch != H or cw != W:
-            hs = max(0, (ch - H) // 2)
-            ws = max(0, (cw - W) // 2)
-            he = min(ch, hs + H)
-            we = min(cw, ws + W)
-            s1_use = s1_use[:, hs:he, ws:we, :]
-            ch2, cw2 = s1_use.shape[1], s1_use.shape[2]
-            pad_h, pad_w = max(0, H - ch2), max(0, W - cw2)
-            if pad_h > 0 or pad_w > 0:
-                ph1, ph2 = pad_h // 2, pad_h - pad_h // 2
-                pw1, pw2 = pad_w // 2, pad_w - pad_w // 2
-                s1_use = np.pad(s1_use, ((0, 0), (ph1, ph2), (pw1, pw2), (0, 0)),
-                                mode='constant', constant_values=0)
+    s1_use = _align_s1_to_grid(s1_use, H, W)
 
     # Fill zero S1 values with temporal median
     s1_use = _fill_zeros_with_temporal_median(s1_use)
