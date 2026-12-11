@@ -7,6 +7,10 @@ Clarified handling of year parameter in run-project as:
 3. Clarified `run-project` help text for `--year` and `--tm-patch`.
 4. Clarified `tm-patch` help text for `--year` and `--year-column`: a populated `--year-column` value takes precedence, and `--year` is only the fallback for empty rows.
 
+## 2026/10/08
+1. Restructured test to comply with the unit and integration folder structure as appropriate.
+2. Updated Github workflow to run smoke tests and unit tests
+
 ## 2026/09/16
 1. Added control to pyproject.toml file for whether tests of golden or ARD tile datasets are run.
 2. Updated conftest with the logic for handling this control.
